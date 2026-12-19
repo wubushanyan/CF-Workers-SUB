@@ -206,7 +206,10 @@ export default {
 				const subConverterResponse = await fetch(subConverterUrl, { headers: { 'User-Agent': userAgentHeader } });//订阅转换
 				if (!subConverterResponse.ok) return new Response(base64Data, { headers: responseHeaders });
 				let subConverterContent = await subConverterResponse.text();
-				if (订阅格式 == 'clash') subConverterContent = await clashFix(subConverterContent);
+				if (订阅格式 == 'clash') {
+					subConverterContent = await clashFix(subConverterContent);
+					subConverterContent = restoreHy2Hopping(subConverterContent, result);
+				}
 				// 只有非浏览器订阅才会返回SUBNAME
 				if (!userAgent.includes('mozilla')) responseHeaders["Content-Disposition"] = `attachment; filename*=utf-8''${encodeURIComponent(FileName)}`;
 				return new Response(subConverterContent, { headers: responseHeaders });
@@ -299,6 +302,114 @@ async function MD5MD5(text) {
 	const secondHex = secondPassArray.map(b => b.toString(16).padStart(2, '0')).join('');
 
 	return secondHex.toLowerCase();
+}
+
+// 仅在 Clash 转换后补回原始 Hy2 链接声明的跳跃参数。
+// 所有映射只在当前请求内使用；不记录密码，不发起额外请求。
+function restoreHy2Hopping(yaml, rawLinks) {
+	try {
+		const sources = new Map();
+		for (const line of rawLinks.split('\n')) {
+			if (!/^(?:hysteria2|hy2):\/\//i.test(line.trim())) continue;
+			try {
+				const uri = new URL(line.trim());
+				const id = hy2Identity(decodeURIComponent(uri.hash.slice(1)), uri.hostname,
+					uri.port || '443', decodeURIComponent(uri.username));
+				if (!id || uri.password) continue;
+				const q = uri.searchParams;
+				const ranges = [...q.getAll('mport'), ...q.getAll('ports')];
+				const intervals = [...q.getAll('hop-interval'), ...q.getAll('hop_interval')];
+				let hop = null;
+				if (ranges.length === 1 && intervals.length <= 1 && validHy2Ports(ranges[0])) {
+					const seconds = intervals[0];
+					if (seconds === undefined || (/^\d{1,5}$/.test(seconds) && Number(seconds) >= 5)) {
+						hop = { ports: ranges[0], interval: Number(seconds) || 0 };
+					}
+				}
+				// 同一身份出现多份配置时不猜测，避免把固定端口节点改成跳跃节点。
+				sources.set(id, sources.has(id) ? null : hop);
+			} catch { /* 单个 URI 异常不影响订阅 */ }
+		}
+		if (![...sources.values()].some(Boolean)) return yaml;
+
+		// 当前 SUBAPI 为每个节点生成一行 flow mapping。只在 proxies 段插入字段，
+		// 不重新序列化 YAML，保留原有注释、换行、节点顺序、代理组和规则。
+		const lines = yaml.split('\n');
+		const changes = new Map();
+		let inProxies = false;
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i];
+			if (/^proxies:\s*(?:#.*)?$/.test(line)) { inProxies = true; continue; }
+			if (!inProxies) continue;
+			if (/^[^\s#-]/.test(line)) break;
+			if (!line.includes('hysteria2')) continue;
+			const match = /^ *- +\{(.*)\}[ \t]*(?:#.*)?\r?$/.exec(line);
+			if (!match) continue;
+			const fields = hy2FlowFields(match[1]);
+			if (!fields || fields.type !== 'hysteria2') continue;
+			const key = hy2Identity(fields.name, fields.server, fields.port, fields.password || fields.auth);
+			const hop = sources.get(key);
+			if (!hop || (fields.auth && fields.password && fields.auth !== fields.password)) continue;
+			if (changes.has(key)) { changes.set(key, null); continue; }
+			const add = [];
+			if (!('ports' in fields)) add.push('ports: "' + hop.ports + '"');
+			else if (fields.ports !== hop.ports) { changes.set(key, null); continue; }
+			if (hop.interval && !('hop-interval' in fields)) add.push('hop-interval: ' + hop.interval);
+			const pos = line.indexOf('{') + 1 + match[1].length;
+			changes.set(key, add.length ? [i, line.slice(0, pos) + ', ' + add.join(', ') + line.slice(pos)] : null);
+		}
+		for (const edit of changes.values()) if (edit) lines[edit[0]] = edit[1];
+		return lines.join('\n');
+	} catch { return yaml; }
+}
+
+function hy2Identity(name, server, port, password) {
+	if (!name || !server || !password || !/^\d{1,5}$/.test(port)) return null;
+	// 转换器可能给名称加上地区旗帜。仍然严格区分 hy2、hy22 等名称。
+	const label = name.trim().replace(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*/u, '');
+	if (!label) return null;
+	return JSON.stringify([label, server.toLowerCase().replace(/^\[|\]$/g, ''), Number(port), password]);
+}
+
+function validHy2Ports(value) {
+	if (!value || value.length > 512 || !/[-,]/.test(value)) return false;
+	return value.split(',').every(part => {
+		if (!/^\d{1,5}(?:-\d{1,5})?$/.test(part)) return false;
+		const [lo, hi = lo] = part.split('-').map(Number);
+		return lo >= 1 && hi <= 65535 && lo <= hi;
+	});
+}
+
+// 只读简单标量。引号里的逗号及嵌套列表/字典不能当作顶层字段分隔符。
+function hy2FlowFields(body) {
+	const fields = Object.create(null);
+	let start = 0, quote = '', depth = 0;
+	for (let i = 0; i <= body.length; i++) {
+		const c = i === body.length ? ',' : body[i];
+		if (quote) {
+			if (quote === '"' && c === '\\') i++;
+			else if (c === quote) {
+				if (c === "'" && body[i + 1] === "'") i++;
+				else quote = '';
+			}
+		} else if (c === '"' || c === "'") quote = c;
+		else if (c === '[' || c === '{') depth++;
+		else if (c === ']' || c === '}') { if (--depth < 0) return null; }
+		else if (c === ',' && depth === 0) {
+			const pair = /^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/.exec(body.slice(start, i).trim());
+			if (!pair || pair[1] in fields) return null;
+			let value = pair[2];
+			if (value.startsWith('"')) {
+				try { value = JSON.parse(value); } catch { return null; }
+			} else if (value.startsWith("'")) {
+				if (!value.endsWith("'")) return null;
+				value = value.slice(1, -1).replace(/''/g, "'");
+			}
+			fields[pair[1]] = value;
+			start = i + 1;
+		}
+	}
+	return !quote && depth === 0 ? fields : null;
 }
 
 function clashFix(content) {
